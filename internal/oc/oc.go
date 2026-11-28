@@ -1,5 +1,4 @@
-// Package oc wraps the OpenCode CLI: listing sessions, exporting transcript
-// text, and launching/resuming the TUI.
+// Package oc wraps the OpenCode CLI as a harness provider.
 package oc
 
 import (
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/jan25/meatproxy/internal/execx"
+	"github.com/jan25/meatproxy/internal/harness"
 )
 
 const (
@@ -18,17 +18,24 @@ const (
 	exportTimeout = 60 * time.Second
 )
 
-// Session is the subset of `opencode session list --format json` meatproxy uses.
-type Session struct {
+// Provider implements harness.Provider for OpenCode.
+type Provider struct{}
+
+func init() { harness.Register(Provider{}) }
+
+func (Provider) Name() string { return "opencode" }
+func (Provider) Global() bool { return false } // session list is scoped to a project directory
+
+type listItem struct {
 	ID        string `json:"id"`
 	Title     string `json:"title"`
-	Created   int64  `json:"created"` // unix millis
-	Updated   int64  `json:"updated"` // unix millis
+	Created   int64  `json:"created"`
+	Updated   int64  `json:"updated"`
 	Directory string `json:"directory"`
 }
 
 // ListSessions returns up to max recent sessions for the project at dir.
-func ListSessions(ctx context.Context, dir string, max int) ([]Session, error) {
+func (Provider) ListSessions(ctx context.Context, dir string, max int) ([]harness.Session, error) {
 	out, err := execx.RunOK(ctx, dir, listTimeout, "opencode", "session", "list", "--format", "json", "-n", fmt.Sprint(max))
 	if err != nil {
 		return nil, fmt.Errorf("opencode session list: %w", err)
@@ -36,19 +43,22 @@ func ListSessions(ctx context.Context, dir string, max int) ([]Session, error) {
 	if len(out) == 0 {
 		return nil, nil
 	}
-	var sessions []Session
-	if err := json.Unmarshal(out, &sessions); err != nil {
+	var items []listItem
+	if err := json.Unmarshal(out, &items); err != nil {
 		return nil, fmt.Errorf("parse opencode session list: %w", err)
+	}
+	sessions := make([]harness.Session, len(items))
+	for i, item := range items {
+		sessions[i] = harness.Session{
+			ID: item.ID, Title: item.Title, Directory: item.Directory,
+			CreatedAt: item.Created, UpdatedAt: item.Updated,
+		}
 	}
 	return sessions, nil
 }
 
 // exportShape mirrors `opencode session export` JSON.
 type exportShape struct {
-	Info struct {
-		ID    string `json:"id"`
-		Title string `json:"title"`
-	} `json:"info"`
 	Messages []struct {
 		Type string `json:"type"`
 		Text string `json:"text"`
@@ -59,9 +69,8 @@ type exportShape struct {
 	} `json:"messages"`
 }
 
-// ExportText returns the searchable text of a session: every user prompt and
-// every non-reasoning assistant text part, joined by newlines.
-func ExportText(ctx context.Context, dir, sessionID string) (string, error) {
+// ExportText returns user prompts and non-reasoning assistant text.
+func (Provider) ExportText(ctx context.Context, dir, sessionID string) (string, error) {
 	out, err := execx.RunOK(ctx, dir, exportTimeout, "opencode", "session", "export", sessionID)
 	if err != nil {
 		return "", fmt.Errorf("opencode session export %s: %w", sessionID, err)
@@ -90,24 +99,21 @@ func ExportText(ctx context.Context, dir, sessionID string) (string, error) {
 	return string(b), nil
 }
 
-// Launch starts a fresh interactive opencode TUI in dir (foreground).
-func Launch(dir string) error {
+// Launch starts a fresh interactive TUI in dir (foreground).
+func (Provider) Launch(_ context.Context, dir string) error {
 	return runInteractive(dir, []string{"opencode", dir})
 }
 
 // Resume continues an existing session in dir (foreground).
-func Resume(dir, sessionID string) error {
+func (Provider) Resume(_ context.Context, dir, sessionID string) error {
 	return runInteractive(dir, []string{"opencode", dir, "--session", sessionID})
 }
 
-// runInteractive hands the terminal to opencode: inherited stdio, no timeout,
-// no output capture — the TUI owns the screen until the user exits.
-// (Deliberately outside execx: the hardened runner is for captured runs.)
+// runInteractive hands the terminal to the TUI: inherited stdio, no timeout,
+// no output capture. Deliberately outside execx.
 func runInteractive(dir string, argv []string) error {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = dir
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	return cmd.Run()
 }

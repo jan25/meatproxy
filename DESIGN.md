@@ -18,13 +18,18 @@ main.go ──► indexer ──► oc ──► execx ──► opencode CLI
     └──► ui / logx
 ```
 
-`internal/oc` is the only harness-specific package. `internal/db` stores a `harness` discriminator, so adding Claude is a new provider package plus dispatch — no schema rewrite.
+`internal/harness` defines the provider interface and registry. `internal/oc`, `internal/claude`, and `internal/codex` implement it and register on init. `internal/db` stores a `harness` discriminator on sessions and features, so adding another harness needs no schema rewrite.
+
+- OpenCode is **scoped**: `session list` runs per project directory.
+- Claude and Codex are **global**: their local JSONL transcripts are scanned once (`~/.claude/projects/**`, `~/.codex/sessions/**`), with `MEATPROXY_CLAUDE_DIR` / `MEATPROXY_CODEX_DIR` overrides for tests. Titles come from the first user prompt; body text from user/assistant messages.
+
+New sessions use the default harness from `~/.meatproxy/config.json` (set via `meatproxy set`, `all` resets to OpenCode) or `--harness`. Existing sessions always resume in their recorded harness; `--harness` on `open` overrides that for one invocation. `list` searches all harnesses unless `--harness` filters it.
 
 ## Data model (`~/.meatproxy/meatproxy.db`)
 
-- `sessions`: `oc_id`, `harness`, `title`, `project_dir`, created/updated (unix millis), `content_indexed`. Unique on `(harness, oc_id)`.
+- `sessions`: `oc_id`, `harness`, `title`, `project_dir`, created/updated (unix millis), `content_indexed`. Unique on `(harness, oc_id)`. Title sync writes the FTS title row immediately so sessions are searchable before body indexing finishes.
 - `sessions_fts`: FTS5 virtual table (`title`, `body`), rowid = `sessions.id`. Body is the concatenation of user prompts and assistant text parts from `opencode session export` (reasoning parts skipped).
-- `features`: `(slug, repo_root)` → worktree path, linked `oc_session_id`. A legacy empty `branch` column is kept (schema v3) so older binaries can still read the table.
+- `features`: `(slug, repo_root)` → worktree path, harness, linked `oc_session_id` (schema v4 adds `harness`). A legacy empty `branch` column is kept (schema v3) so older binaries can still read the table.
 - `schema_migrations`: versioned, append-only migrations; applied on every open.
 
 SQLite runs in WAL mode with a busy timeout so the index worker writes while commands read.

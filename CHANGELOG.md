@@ -8,6 +8,12 @@ Entries are added when pull requests merge, newest first. Format:
 - change
 ```
 
+## #14 — Claude and Codex support, set default harness (2026-11-28)
+
+- Add `claude` and `codex` harness providers: keyword search across OpenCode, Claude Code, and Codex sessions; feature worktrees record which harness owns their session.
+- `meatproxy set <harness|all>` sets the default harness for new sessions only; existing sessions resume with their recorded harness, and `--harness` overrides per command.
+- Title sync now writes FTS rows immediately so new sessions are searchable before message text is indexed.
+
 ## #13 — new never resumes (2026-11-28)
 
 - `new` always starts a fresh session; rerunning it for a feature that already has one points to `open` instead of resuming.
