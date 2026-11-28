@@ -25,11 +25,12 @@ type Session struct {
 	ContentIndexed bool
 }
 
-// Feature maps a feature slug in one repo to its worktree and opencode session.
+// Feature maps a feature slug in one repo to its worktree and harness session.
 type Feature struct {
 	Slug         string
 	RepoRoot     string
 	WorktreePath string
+	Harness      string
 	OCSessionID  string // empty until linked
 	CreatedAt    int64
 }
@@ -105,6 +106,8 @@ var migrations = []string{
 	// 3: keep the branch column for compatibility with older binaries that
 	// still query it. New code never reads or writes it.
 	`ALTER TABLE features ADD COLUMN branch TEXT NOT NULL DEFAULT '';`,
+	// 4: features track which harness their session belongs to.
+	`ALTER TABLE features ADD COLUMN harness TEXT NOT NULL DEFAULT 'opencode';`,
 }
 
 func migrate(handle *sql.DB) error {
@@ -157,7 +160,17 @@ func UpsertSession(handle *sql.DB, s Session) (int64, error) {
 			return 0, err
 		}
 	}
-	return id, nil
+	// Titles are searchable immediately; the worker fills in body text later.
+	var exists int
+	if err := handle.QueryRow(`SELECT count(*) FROM sessions_fts WHERE rowid = ?`, id).Scan(&exists); err != nil {
+		return 0, err
+	}
+	if exists == 0 {
+		_, err = handle.Exec(`INSERT INTO sessions_fts (rowid, title, body) VALUES (?, ?, '')`, id, s.Title)
+	} else {
+		_, err = handle.Exec(`UPDATE sessions_fts SET title = ? WHERE rowid = ?`, s.Title, id)
+	}
+	return id, err
 }
 
 // SessionsWithoutContent returns up to limit session rows that still need
@@ -181,14 +194,14 @@ func SessionsWithoutContent(handle *sql.DB, limit int) ([]Session, error) {
 }
 
 // IndexContent stores a session's message body in FTS and marks it indexed.
-func IndexContent(handle *sql.DB, ocID, body string) error {
+func IndexContent(handle *sql.DB, harnessName, ocID, body string) error {
 	tx, err := handle.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	var id int64
-	if err := tx.QueryRow(`SELECT id FROM sessions WHERE oc_id = ?`, ocID).Scan(&id); err != nil {
+	if err := tx.QueryRow(`SELECT id FROM sessions WHERE harness = ? AND oc_id = ?`, harnessName, ocID).Scan(&id); err != nil {
 		return err
 	}
 	if _, err := tx.Exec(`DELETE FROM sessions_fts WHERE rowid = ?`, id); err != nil {
@@ -215,17 +228,32 @@ func ftsQuery(keywords []string) string {
 
 // Search finds sessions whose title or indexed body matches the keywords,
 // newest first. Empty keywords returns recent sessions.
-func Search(handle *sql.DB, keywords []string, limit int) ([]Match, error) {
+func Search(handle *sql.DB, keywords []string, limit int, harnessName string) ([]Match, error) {
 	var rows *sql.Rows
 	var err error
+	cols := `s.oc_id, s.harness, s.title, s.project_dir, s.created_at, s.updated_at, s.content_indexed`
 	if len(keywords) == 0 {
-		rows, err = handle.Query(`SELECT s.oc_id, s.title, s.project_dir, s.created_at, s.updated_at, s.content_indexed, 0
-			FROM sessions s ORDER BY s.updated_at DESC LIMIT ?`, limit)
+		query := `SELECT ` + cols + `, 0 FROM sessions s`
+		args := []any{}
+		if harnessName != "" {
+			query += ` WHERE s.harness = ?`
+			args = append(args, harnessName)
+		}
+		query += ` ORDER BY s.updated_at DESC LIMIT ?`
+		args = append(args, limit)
+		rows, err = handle.Query(query, args...)
 	} else {
-		rows, err = handle.Query(`SELECT s.oc_id, s.title, s.project_dir, s.created_at, s.updated_at, s.content_indexed,
-				bm25(sessions_fts) AS rank
+		query := `SELECT ` + cols + `, bm25(sessions_fts) AS rank
 			FROM sessions_fts JOIN sessions s ON s.id = sessions_fts.rowid
-			WHERE sessions_fts MATCH ? ORDER BY s.updated_at DESC LIMIT ?`, ftsQuery(keywords), limit)
+			WHERE sessions_fts MATCH ?`
+		args := []any{ftsQuery(keywords)}
+		if harnessName != "" {
+			query += ` AND s.harness = ?`
+			args = append(args, harnessName)
+		}
+		query += ` ORDER BY s.updated_at DESC LIMIT ?`
+		args = append(args, limit)
+		rows, err = handle.Query(query, args...)
 	}
 	if err != nil {
 		return nil, err
@@ -234,7 +262,7 @@ func Search(handle *sql.DB, keywords []string, limit int) ([]Match, error) {
 	var out []Match
 	for rows.Next() {
 		var m Match
-		if err := rows.Scan(&m.OCID, &m.Title, &m.ProjectDir, &m.CreatedAt, &m.UpdatedAt, &m.ContentIndexed, &m.Rank); err != nil {
+		if err := rows.Scan(&m.OCID, &m.Harness, &m.Title, &m.ProjectDir, &m.CreatedAt, &m.UpdatedAt, &m.ContentIndexed, &m.Rank); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
@@ -244,21 +272,22 @@ func Search(handle *sql.DB, keywords []string, limit int) ([]Match, error) {
 
 // UpsertFeature creates or updates a feature mapping; pass ocSessionID to link.
 func UpsertFeature(handle *sql.DB, f Feature) error {
-	_, err := handle.Exec(`INSERT INTO features (slug, repo_root, worktree_path, oc_session_id, created_at)
-		VALUES (?, ?, ?, ?, ?)
+	_, err := handle.Exec(`INSERT INTO features (slug, repo_root, worktree_path, harness, oc_session_id, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (slug, repo_root) DO UPDATE SET
 			worktree_path = excluded.worktree_path,
+			harness = excluded.harness,
 			oc_session_id = CASE WHEN excluded.oc_session_id = '' THEN features.oc_session_id ELSE excluded.oc_session_id END`,
-		f.Slug, f.RepoRoot, f.WorktreePath, f.OCSessionID, time.Now().UnixMilli())
+		f.Slug, f.RepoRoot, f.WorktreePath, f.Harness, f.OCSessionID, time.Now().UnixMilli())
 	return err
 }
 
 // GetFeature looks up a feature by slug and repo root.
 func GetFeature(handle *sql.DB, slug, repoRoot string) (Feature, bool, error) {
 	var f Feature
-	err := handle.QueryRow(`SELECT slug, repo_root, worktree_path, oc_session_id, created_at
+	err := handle.QueryRow(`SELECT slug, repo_root, worktree_path, harness, oc_session_id, created_at
 		FROM features WHERE slug = ? AND repo_root = ?`, slug, repoRoot).
-		Scan(&f.Slug, &f.RepoRoot, &f.WorktreePath, &f.OCSessionID, &f.CreatedAt)
+		Scan(&f.Slug, &f.RepoRoot, &f.WorktreePath, &f.Harness, &f.OCSessionID, &f.CreatedAt)
 	if err == sql.ErrNoRows {
 		return Feature{}, false, nil
 	}
@@ -270,7 +299,7 @@ func GetFeature(handle *sql.DB, slug, repoRoot string) (Feature, bool, error) {
 
 // FeaturesByRoot returns every feature mapping recorded for a repo root.
 func FeaturesByRoot(handle *sql.DB, repoRoot string) ([]Feature, error) {
-	rows, err := handle.Query(`SELECT slug, repo_root, worktree_path, oc_session_id, created_at
+	rows, err := handle.Query(`SELECT slug, repo_root, worktree_path, harness, oc_session_id, created_at
 		FROM features WHERE repo_root = ? ORDER BY created_at DESC`, repoRoot)
 	if err != nil {
 		return nil, err
@@ -279,7 +308,7 @@ func FeaturesByRoot(handle *sql.DB, repoRoot string) ([]Feature, error) {
 	var out []Feature
 	for rows.Next() {
 		var f Feature
-		if err := rows.Scan(&f.Slug, &f.RepoRoot, &f.WorktreePath, &f.OCSessionID, &f.CreatedAt); err != nil {
+		if err := rows.Scan(&f.Slug, &f.RepoRoot, &f.WorktreePath, &f.Harness, &f.OCSessionID, &f.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, f)

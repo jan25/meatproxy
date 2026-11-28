@@ -1,9 +1,10 @@
-// meatproxy is a wrapper around coding harnesses (OpenCode in v0) that adds
-// keyword search over past sessions and a worktree-per-feature workflow.
+// meatproxy is a wrapper around coding harnesses (OpenCode, Claude, Codex)
+// that adds keyword search over past sessions and a worktree-per-feature workflow.
 //
-//	meatproxy new <feature>    # create/reuse worktree, launch opencode, link session
+//	meatproxy new <feature>    # start a fresh session in a worktree
 //	meatproxy list [keywords]  # search sessions (titles + indexed message text)
-//	meatproxy open [keywords]  # search, pick, resume in opencode
+//	meatproxy open [keywords]  # search, pick, resume in the session's harness
+//	meatproxy set <harness>    # default harness for new sessions
 package main
 
 import (
@@ -16,11 +17,15 @@ import (
 	"strings"
 	"time"
 
+	_ "github.com/jan25/meatproxy/internal/claude" // register provider
+	_ "github.com/jan25/meatproxy/internal/codex"  // register provider
+	"github.com/jan25/meatproxy/internal/config"
 	"github.com/jan25/meatproxy/internal/db"
 	"github.com/jan25/meatproxy/internal/execx"
+	"github.com/jan25/meatproxy/internal/harness"
 	"github.com/jan25/meatproxy/internal/indexer"
 	"github.com/jan25/meatproxy/internal/logx"
-	"github.com/jan25/meatproxy/internal/oc"
+	_ "github.com/jan25/meatproxy/internal/oc" // register provider
 	"github.com/jan25/meatproxy/internal/ui"
 	"github.com/jan25/meatproxy/internal/worktree"
 )
@@ -45,6 +50,8 @@ func main() {
 		err = cmdList(ctx, os.Args[2:])
 	case "open":
 		err = cmdOpen(ctx, os.Args[2:])
+	case "set":
+		err = cmdSet(os.Args[2:])
 	case "update":
 		err = cmdUpdate(ctx, os.Args[2:])
 	case "__index-worker": // hidden: detached background content indexer
@@ -77,15 +84,39 @@ usage:
                               no keywords lists recent sessions
   meatproxy open [keywords…]  search, pick, and resume a session in opencode
 
-  meatproxy update            download and run the latest install.sh
+  meatproxy set [harness|all]  set default harness for new sessions
+  meatproxy update             download and run the latest install.sh
 
 flags:
+  --harness <name>            override harness for this command (new/list/open)
   --deep                      block until all pending sessions are fully indexed
                               (without it, indexing continues in the background)
   --limit N                   max results for list (default `+fmt.Sprint(searchLimit)+`)
 
 logging: ~/.meatproxy/logs (level via MEATPROXY_LOG=debug)
 `)
+}
+
+// cmdSet reads or changes the default harness used for new sessions. Existing
+// sessions keep the harness recorded with them.
+func cmdSet(args []string) error {
+	if wantsHelp(args) {
+		usage()
+		return nil
+	}
+	if len(args) == 0 {
+		ui.Printf("default harness for new sessions: %s\n", config.Load().NewHarness())
+		return nil
+	}
+	if len(args) != 1 {
+		return fmt.Errorf("usage: meatproxy set [harness|all]")
+	}
+	name := args[0] // "all" is the reset sentinel; NewHarness maps it to opencode
+	if err := config.Set(name); err != nil {
+		return err
+	}
+	ui.Printf("default harness for new sessions: %s\n", config.Load().NewHarness())
+	return nil
 }
 
 const installScriptURL = "https://raw.githubusercontent.com/jan25/meatproxy/main/install.sh"
@@ -133,11 +164,10 @@ func cmdUpdate(ctx context.Context, args []string) error {
 	return nil
 }
 
-// syncAndIndex performs the implicit sync: inline title sync (never stale
-// results) plus a detached background worker for message text.
-// OpenCode scopes session list per project directory, so we sync cwd, the git
-// root, and its parent — enough to cover sessions started in the workspace.
-func syncAndIndex(ctx context.Context, deep bool) (*sql.DB, error) {
+// syncAndIndex performs implicit title sync from the selected harnesses plus
+// detached background content indexing. Global providers (Claude, Codex) are
+// read once; scoped providers (OpenCode) are read per project directory.
+func syncAndIndex(ctx context.Context, deep bool, filter string) (*sql.DB, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		cwd = "."
@@ -152,11 +182,28 @@ func syncAndIndex(ctx context.Context, deep bool) (*sql.DB, error) {
 			scopes = append(scopes, parent)
 		}
 	}
+	providers := harness.All()
+	if filter != "" {
+		p, err := harness.Get(filter)
+		if err != nil {
+			return nil, err
+		}
+		providers = []harness.Provider{p}
+	}
 	var syncErr error
-	for _, dir := range scopes {
-		if err := indexer.SyncTitles(ctx, dir); err != nil {
-			syncErr = err
-			logx.Warnf("title sync for %s: %v", dir, err)
+	for _, p := range providers {
+		if p.Global() {
+			if err := indexer.SyncTitles(ctx, cwd, p, 500); err != nil {
+				syncErr = err
+				logx.Warnf("%s title sync: %v", p.Name(), err)
+			}
+			continue
+		}
+		for _, dir := range scopes {
+			if err := indexer.SyncTitles(ctx, dir, p, 500); err != nil {
+				syncErr = err
+				logx.Warnf("%s title sync for %s: %v", p.Name(), dir, err)
+			}
 		}
 	}
 	handle, err := db.Open()
@@ -179,8 +226,12 @@ func syncAndIndex(ctx context.Context, deep bool) (*sql.DB, error) {
 			if _, statErr := os.Stat(f.WorktreePath); statErr != nil {
 				continue
 			}
-			if err := indexer.SyncTitles(ctx, f.WorktreePath); err != nil {
-				logx.Warnf("title sync for %s: %v", f.WorktreePath, err)
+			p, err := harness.Get(f.Harness)
+			if err != nil || p.Global() {
+				continue
+			}
+			if err := indexer.SyncTitles(ctx, f.WorktreePath, p, 500); err != nil {
+				logx.Warnf("%s title sync for %s: %v", p.Name(), f.WorktreePath, err)
 			}
 		}
 	}
@@ -209,9 +260,9 @@ func syncAndIndex(ctx context.Context, deep bool) (*sql.DB, error) {
 	return handle, nil
 }
 
-// parseArgs accepts --deep / --limit anywhere in the argument list, plus -n
-// as an alias for --limit, so flags-after-keywords works naturally.
-func parseArgs(args []string, withLimit bool) (deep bool, limit int, keywords []string, err error) {
+// parseArgs accepts flags anywhere in the argument list so flags-after-keywords
+// works naturally. --harness overrides the configured harness for this command.
+func parseArgs(args []string, withLimit bool) (deep bool, limit int, keywords []string, harnessName string, err error) {
 	limit = searchLimit
 	for i := 0; i < len(args); i++ {
 		switch a := args[i]; a {
@@ -219,25 +270,35 @@ func parseArgs(args []string, withLimit bool) (deep bool, limit int, keywords []
 			deep = true
 		case "--limit", "-limit", "-n", "--n":
 			if !withLimit || i+1 >= len(args) {
-				return false, 0, nil, fmt.Errorf("%s requires a number", a)
+				return false, 0, nil, "", fmt.Errorf("%s requires a number", a)
 			}
 			i++
 			limit, err = strconv.Atoi(args[i])
 			if err != nil || limit < 1 {
-				return false, 0, nil, fmt.Errorf("%s requires a positive number", a)
+				return false, 0, nil, "", fmt.Errorf("%s requires a positive number", a)
 			}
+		case "--harness":
+			if i+1 >= len(args) {
+				return false, 0, nil, "", fmt.Errorf("--harness requires a name")
+			}
+			i++
+			harnessName = args[i]
 		default:
+			if strings.HasPrefix(a, "--harness=") {
+				harnessName = strings.TrimPrefix(a, "--harness=")
+				continue
+			}
 			keywords = append(keywords, a)
 		}
 	}
-	return deep, limit, keywords, nil
+	return deep, limit, keywords, harnessName, nil
 }
 
 type matchPick db.Match
 
 func (m matchPick) Label() string {
-	return fmt.Sprintf("%-7s %s  [%s]%s",
-		ui.ShortRelTime(m.UpdatedAt), truncate(m.Title, 70),
+	return fmt.Sprintf("%-8s %-7s %s  [%s]%s",
+		m.Harness, ui.ShortRelTime(m.UpdatedAt), truncate(m.Title, 70),
 		shortPath(m.ProjectDir), indexedMark(m.ContentIndexed))
 }
 
@@ -274,8 +335,8 @@ func shortPath(p string) string {
 
 func printMatches(matches []db.Match) {
 	for _, m := range matches {
-		ui.Printf("%-7s %s  %s  %s%s\n",
-			ui.ShortRelTime(m.UpdatedAt), truncate(m.Title, 70), shortPath(m.ProjectDir),
+		ui.Printf("%-8s %-7s %s  %s  %s%s\n",
+			m.Harness, ui.ShortRelTime(m.UpdatedAt), truncate(m.Title, 70), shortPath(m.ProjectDir),
 			m.OCID, indexedMark(m.ContentIndexed))
 	}
 }
@@ -286,16 +347,16 @@ func cmdList(ctx context.Context, args []string) error {
 		usage()
 		return nil
 	}
-	deep, limit, keywords, err := parseArgs(args, true)
+	deep, limit, keywords, harnessName, err := parseArgs(args, true)
 	if err != nil {
 		return err
 	}
-	handle, err := syncAndIndex(ctx, deep)
+	handle, err := syncAndIndex(ctx, deep, harnessName)
 	if err != nil {
 		return err
 	}
 	defer handle.Close()
-	matches, err := db.Search(handle, keywords, limit)
+	matches, err := db.Search(handle, keywords, limit, harnessName)
 	if err != nil {
 		return err
 	}
@@ -313,16 +374,18 @@ func cmdOpen(ctx context.Context, args []string) error {
 		usage()
 		return nil
 	}
-	deep, _, keywords, err := parseArgs(args, false)
+	deep, _, keywords, harnessName, err := parseArgs(args, false)
 	if err != nil {
 		return err
 	}
-	handle, err := syncAndIndex(ctx, deep)
+	// --harness on open overrides the resume provider, not the search scope:
+	// sessions from every harness remain discoverable.
+	handle, err := syncAndIndex(ctx, deep, "")
 	if err != nil {
 		return err
 	}
 	defer handle.Close()
-	matches, err := db.Search(handle, keywords, searchLimit)
+	matches, err := db.Search(handle, keywords, searchLimit, "")
 	if err != nil {
 		return err
 	}
@@ -345,8 +408,17 @@ func cmdOpen(ctx context.Context, args []string) error {
 		pick = matches[n]
 	}
 
-	ui.Printf("resuming %s in %s\n", truncate(pick.Title, 60), shortPath(pick.ProjectDir))
-	return oc.Resume(pick.ProjectDir, pick.OCID)
+	// A session resumes with the harness that created it; --harness overrides.
+	providerName := pick.Harness
+	if harnessName != "" && harnessName != config.All {
+		providerName = harnessName
+	}
+	p, err := harness.Get(providerName)
+	if err != nil {
+		return err
+	}
+	ui.Printf("resuming %s in %s with %s\n", truncate(pick.Title, 60), shortPath(pick.ProjectDir), p.Name())
+	return p.Resume(ctx, pick.ProjectDir, pick.OCID)
 }
 
 // featureScope returns the directory used to key a feature: the git root, or
@@ -366,12 +438,24 @@ func cmdNew(ctx context.Context, args []string) error {
 		usage()
 		return nil
 	}
-	if len(args) != 1 || strings.TrimSpace(args[0]) == "" {
-		return fmt.Errorf("usage: meatproxy new <feature>")
+	_, _, positional, harnessName, err := parseArgs(args, false)
+	if err != nil {
+		return err
 	}
-	slug := worktree.Slug(args[0])
+	if len(positional) != 1 || strings.TrimSpace(positional[0]) == "" {
+		return fmt.Errorf("usage: meatproxy new [--harness <name>] <feature>")
+	}
+	slug := worktree.Slug(positional[0])
 	if slug == "" {
 		return fmt.Errorf("feature name must contain letters or digits")
+	}
+	name := harnessName
+	if name == "" || name == config.All {
+		name = config.Load().NewHarness()
+	}
+	provider, err := harness.Get(name)
+	if err != nil {
+		return err
 	}
 
 	// Outside a git repo there is no worktree to create: run a session in the
@@ -404,7 +488,7 @@ func cmdNew(ctx context.Context, args []string) error {
 		handle.Close()
 		return fmt.Errorf("feature %q already has a session; use 'meatproxy open <keywords>' to resume it", slug)
 	}
-	feature.Slug, feature.RepoRoot, feature.WorktreePath = slug, repoRoot, path
+	feature.Slug, feature.RepoRoot, feature.WorktreePath, feature.Harness = slug, repoRoot, path, provider.Name()
 	if err := db.UpsertFeature(handle, feature); err != nil {
 		handle.Close()
 		return err
@@ -420,17 +504,17 @@ func cmdNew(ctx context.Context, args []string) error {
 		ui.Printf("worktree reused: %s\n", path)
 	}
 
-	// Launch opencode, then link whatever session the user started in the TUI.
-	if err := oc.Launch(path); err != nil {
+	// Launch the harness, then link whatever session the user started.
+	if err := provider.Launch(ctx, path); err != nil {
 		return err
 	}
-	linkSession(ctx, slug, repoRoot, path)
+	linkSession(ctx, slug, repoRoot, path, provider)
 	return nil
 }
 
 // linkSession best-effort records the newest session created in the worktree.
-func linkSession(ctx context.Context, slug, repoRoot, path string) {
-	sessions, err := oc.ListSessions(ctx, path, 5)
+func linkSession(ctx context.Context, slug, repoRoot, path string, provider harness.Provider) {
+	sessions, err := provider.ListSessions(ctx, path, 5)
 	if err != nil || len(sessions) == 0 {
 		logx.Warnf("could not link session for feature %q: %v", slug, err)
 		return
@@ -480,9 +564,12 @@ func cmdWorktreeOnly(ctx context.Context, args []string) error {
 		return err
 	}
 	feature.Slug, feature.RepoRoot, feature.WorktreePath = slug, repoRoot, path
+	if feature.Harness == "" {
+		feature.Harness = config.Load().NewHarness()
+	}
 	if err := db.UpsertFeature(handle, feature); err != nil {
 		return err
 	}
-	ui.Printf("slug=%s path=%s created=%v existed=%v\n", slug, filepath.Base(path), created, existed)
+	ui.Printf("slug=%s path=%s harness=%s created=%v existed=%v\n", slug, filepath.Base(path), feature.Harness, created, existed)
 	return nil
 }

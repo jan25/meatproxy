@@ -1,7 +1,7 @@
 // Package indexer implements implicit, non-blocking synchronization between
-// OpenCode and the local SQLite index.
+// each harness and the local SQLite index.
 //
-// Title sync runs inline on every command (one fast `session list` call).
+// Title sync runs inline on every command (a fast discovery pass).
 // Message-text indexing runs in a detached background worker process so no
 // command ever waits on exports. `--deep` is the only blocking path.
 package indexer
@@ -15,8 +15,8 @@ import (
 	"time"
 
 	"github.com/jan25/meatproxy/internal/db"
+	"github.com/jan25/meatproxy/internal/harness"
 	"github.com/jan25/meatproxy/internal/logx"
-	"github.com/jan25/meatproxy/internal/oc"
 	"github.com/jan25/meatproxy/internal/paths"
 	"github.com/jan25/meatproxy/internal/ui"
 )
@@ -32,8 +32,8 @@ const (
 
 // SyncTitles refreshes session metadata for the project at dir into the DB.
 // Fast, and always run before list/open so results are never stale.
-func SyncTitles(ctx context.Context, dir string) error {
-	sessions, err := oc.ListSessions(ctx, dir, 500)
+func SyncTitles(ctx context.Context, dir string, p harness.Provider, max int) error {
+	sessions, err := p.ListSessions(ctx, dir, max)
 	if err != nil {
 		return err
 	}
@@ -44,14 +44,14 @@ func SyncTitles(ctx context.Context, dir string) error {
 	defer handle.Close()
 	for _, s := range sessions {
 		if _, err := db.UpsertSession(handle, db.Session{
-			OCID: s.ID, Harness: "opencode",
+			OCID: s.ID, Harness: p.Name(),
 			Title: s.Title, ProjectDir: s.Directory,
-			CreatedAt: s.Created, UpdatedAt: s.Updated,
+			CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt,
 		}); err != nil {
 			return err
 		}
 	}
-	logx.Debugf("title sync: %d sessions for %s", len(sessions), dir)
+	logx.Debugf("title sync: %d %s sessions for %s", len(sessions), p.Name(), dir)
 	return nil
 }
 
@@ -153,12 +153,17 @@ func runWorker(alone bool) error {
 				logx.Infof("index worker: deadline reached, %d+ sessions remain", len(pending))
 				return nil
 			}
-			body, err := oc.ExportText(ctx, s.ProjectDir, s.OCID)
+			p, err := harness.Get(s.Harness)
+			if err != nil {
+				logx.Warnf("export %s: %v", s.OCID, err)
+				continue
+			}
+			body, err := p.ExportText(ctx, s.ProjectDir, s.OCID)
 			if err != nil {
 				logx.Warnf("export %s failed (%v); marking skipped", s.OCID, err)
 				body = "" // index empty body so we don't retry forever
 			}
-			if err := db.IndexContent(handle, s.OCID, body); err != nil {
+			if err := db.IndexContent(handle, s.Harness, s.OCID, body); err != nil {
 				return fmt.Errorf("index %s: %w", s.OCID, err)
 			}
 			logx.Debugf("indexed %s (%s)", s.OCID, s.Title)
