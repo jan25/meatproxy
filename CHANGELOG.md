@@ -8,6 +8,11 @@ Entries are added when pull requests merge, newest first. Format:
 - change
 ```
 
+## #13 — new never resumes (2026-11-28)
+
+- `new` always starts a fresh session; rerunning it for a feature that already has one points to `open` instead of resuming.
+- Returning to a feature is done with `open <keywords>`.
+
 ## #12 — Reliable mp command on install (2026-11-28)
 
 - install.sh now symlinks `mp` next to the binary so it works without sourcing shell config, and checks all common rc files (including fish) before adding an alias.

@@ -71,9 +71,8 @@ func usage() {
 	fmt.Print(ui.Logo, ` meatproxy — session discovery + worktree-per-feature for OpenCode
 
 usage:
-  meatproxy new <feature>     create or reuse a detached worktree
-                              (.worktrees/<feature>), launch opencode there,
-                              and link the session; rerun to resume it
+  meatproxy new <feature>     start a fresh session in a detached worktree
+                              (.worktrees/<feature>) for the feature
   meatproxy list [keywords…]  search past sessions (title + message text);
                               no keywords lists recent sessions
   meatproxy open [keywords…]  search, pick, and resume a session in opencode
@@ -350,6 +349,17 @@ func cmdOpen(ctx context.Context, args []string) error {
 	return oc.Resume(pick.ProjectDir, pick.OCID)
 }
 
+// featureScope returns the directory used to key a feature: the git root, or
+// the current directory when not inside a repo.
+func featureScope(ctx context.Context) (scope string, noRepo bool, err error) {
+	root, rootErr := worktree.RepoRoot(ctx, ".")
+	if rootErr == nil && root != "" {
+		return root, false, nil
+	}
+	cwd, err := os.Getwd()
+	return cwd, true, err
+}
+
 // cmdNew implements `meatproxy new <feature>`.
 func cmdNew(ctx context.Context, args []string) error {
 	if wantsHelp(args) {
@@ -366,16 +376,14 @@ func cmdNew(ctx context.Context, args []string) error {
 
 	// Outside a git repo there is no worktree to create: run a session in the
 	// current directory and track the feature there instead.
-	repoRoot, err := worktree.RepoRoot(ctx, ".")
-	noRepo := err != nil || repoRoot == ""
+	repoRoot, noRepo, err := featureScope(ctx)
+	if err != nil {
+		return err
+	}
 	var path string
 	var created bool
 	if noRepo {
-		path, err = os.Getwd()
-		if err != nil {
-			return err
-		}
-		repoRoot = path
+		path = repoRoot
 	} else {
 		path, created, err = worktree.Ensure(ctx, repoRoot, slug)
 		if err != nil {
@@ -391,6 +399,10 @@ func cmdNew(ctx context.Context, args []string) error {
 	if err != nil {
 		handle.Close()
 		return err
+	}
+	if existed && feature.OCSessionID != "" {
+		handle.Close()
+		return fmt.Errorf("feature %q already has a session; use 'meatproxy open <keywords>' to resume it", slug)
 	}
 	feature.Slug, feature.RepoRoot, feature.WorktreePath = slug, repoRoot, path
 	if err := db.UpsertFeature(handle, feature); err != nil {
@@ -408,16 +420,7 @@ func cmdNew(ctx context.Context, args []string) error {
 		ui.Printf("worktree reused: %s\n", path)
 	}
 
-	// Resume the linked session when we have one and this is a rerun.
-	if feature.OCSessionID != "" {
-		if _, statErr := os.Stat(path); statErr == nil {
-			ui.Printf("resuming session for feature %q\n", slug)
-			return oc.Resume(path, feature.OCSessionID)
-		}
-	}
-
-	// Fresh feature (or unlinkable earlier run): launch opencode, then link
-	// whatever session the user started during the TUI run.
+	// Launch opencode, then link whatever session the user started in the TUI.
 	if err := oc.Launch(path); err != nil {
 		return err
 	}
