@@ -8,6 +8,10 @@ Entries are added when pull requests merge, newest first. Format:
 - change
 ```
 
+## #11 — README tagline (2026-11-28)
+
+- Add a one-line selling point below the README title.
+
 ## #10 — Install fallback and Go version (2026-11-28)
 
 - `install.sh` falls back to `GOPROXY=direct` if the module proxy serves a stale `@latest`.
