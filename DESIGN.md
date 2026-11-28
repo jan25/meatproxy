@@ -44,9 +44,9 @@ Search: FTS5 prefix query, all keywords ANDed, newest-first ordering. No keyword
 - slugify name (`.worktrees/<slug>` path);
 - ensure `.git/info/exclude` contains `.worktrees/` (never modify `.gitignore`);
 - `git worktree add --detach` at the current HEAD — no branch is created;
-- upsert feature mapping; if a session is linked, resume it; otherwise launch a fresh `opencode` TUI in the worktree and, after it exits, link the newest session found there (best effort).
+- upsert feature mapping and launch a fresh `opencode` TUI in the worktree; after it exits, link the newest session found there (best effort). If the feature already has a session, `new` errors and points to `open`.
 
-`meatproxy open <keywords>` resumes in the session's recorded `project_dir` — for feature sessions that is the worktree path. The Go process execs the TUI; the calling shell's cwd is unchanged.
+`meatproxy open <keywords>` resumes in the session's recorded `project_dir` — for feature sessions that is the worktree path. Returning to a feature always goes through `open`; `new` never resumes. The Go process execs the TUI; the calling shell's cwd is unchanged.
 
 Outside a git repo, `new` skips worktree creation and runs a session in the current directory, tracking the feature there so a rerun resumes the same session. `list` and `open` work outside repos too (they search sessions synced from the current directory).
 

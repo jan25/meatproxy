@@ -21,16 +21,13 @@ $ mp new auth-refresh                  # start a feature in its own worktree
 🥩 worktree created: .worktrees/auth-refresh (detached HEAD)
 🥩 linked session ses_abc123 to feature "auth-refresh"
 
-$ mp new auth-refresh                  # come back to the same feature
-🥩 resuming session for feature "auth-refresh"
-
 $ mp list rate limit                   # find a past session by keyword
 🥩 2h      Fix rate limit headers  ~/code/myapp    ses_abc123
 
 $ mp open rate                         # one match resumes it directly
 🥩 resuming Fix rate limit headers in .worktrees/auth-refresh
 
-$ mp open auth                         # several matches → numbered pick list
+$ mp open auth                         # come back to a feature; several matches → pick list
 🥩   1. 2h      Fix rate limit headers  [~/code/myapp]
 🥩   2. 3d      Auth refresh work       [~/code/myapp/.worktrees/auth]
 🥩 number (enter to cancel): 2
