@@ -1,5 +1,7 @@
 # 🥩 meatproxy
 
+**Find any past session by keyword; start every feature in its own worktree.**
+
 Sessions from coding harnesses pile up, and finding the one where you solved a specific problem usually means scrolling through names. Working on parallel features has the same friction: creating worktrees by hand and remembering which session belongs to which.
 
 meatproxy makes past sessions searchable by keyword and pairs each feature with its own worktree and session.
