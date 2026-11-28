@@ -8,6 +8,10 @@ Entries are added when pull requests merge, newest first. Format:
 - change
 ```
 
+## #12 — Reliable mp command on install (2026-11-28)
+
+- install.sh now symlinks `mp` next to the binary so it works without sourcing shell config, and checks all common rc files (including fish) before adding an alias.
+
 ## #11 — README tagline (2026-11-28)
 
 - Add a one-line selling point below the README title.

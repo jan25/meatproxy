@@ -70,18 +70,34 @@ if [ "$gobin" != "$bin" ] && [ -d "$(dirname "$gobin")" ]; then
 	cp "$bin" "$gobin"
 	echo "refreshed: $gobin"
 fi
+
+# `mp` works immediately in any shell, even before rc files are sourced.
+ln -sf "$bin" "$destdir/mp"
+echo "linked: $destdir/mp -> meatproxy"
+if [ "$gobin" != "$bin" ] && [ -d "$(dirname "$gobin")" ]; then
+	ln -sf "$gobin" "$(dirname "$gobin")/mp"
+fi
 if ! on_path "$destdir"; then
 	echo "add $destdir to your PATH to use 'meatproxy' directly"
 fi
 
-# Add an `mp` alias to the shell's rc file, unless one already exists.
-rc=""
-case "$(basename "${SHELL:-/bin/sh}")" in
-	zsh) rc="$HOME/.zshrc" ;;
-	bash) rc="$HOME/.bashrc" ;;
-esac
-if [ -n "$rc" ] && ! grep -Eq '^[[:space:]]*alias[[:space:]]+mp=' \
-	"$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" 2>/dev/null; then
+# Add an alias too, unless one already exists in any common shell config.
+fishrc="$HOME/.config/fish/config.fish"
+found=no
+for f in "$HOME/.zshrc" "$HOME/.bashrc" "$HOME/.bash_profile" "$HOME/.profile" "$fishrc"; do
+	if [ -f "$f" ] && grep -Eq '^[[:space:]]*alias[[:space:]]+mp=' "$f"; then
+		found=yes
+		break
+	fi
+done
+if [ "$found" = no ]; then
+	case "$(basename "${SHELL:-/bin/sh}")" in
+		zsh) rc="$HOME/.zshrc" ;;
+		bash) rc="$HOME/.bashrc" ;;
+		fish) rc="$fishrc" ;;
+		*) rc="$HOME/.profile" ;;
+	esac
+	mkdir -p "$(dirname "$rc")"
 	touch "$rc"
 	printf '\n# meatproxy\nalias mp='"'"'meatproxy'"'"'\n' >> "$rc"
 	echo "added alias mp=meatproxy to $rc (restart your shell or run: source $rc)"
